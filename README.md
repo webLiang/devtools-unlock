@@ -36,6 +36,8 @@ This repo started from that exact friction—sites such as [anikai.watch](https:
 
 **Intended use:** legitimate front-end research, learning, and debugging. It does not grant access beyond what the browser already loads for you.
 
+For the NEPU anti-debug scripts and its Cloudflare-blocked player request, see the [investigation notes (Chinese)](analysis/nepu/README.zh-CN.md). Unlocking front-end debugging does not bypass Cloudflare's server-side checks.
+
 ## Install
 
 | Channel | Link |

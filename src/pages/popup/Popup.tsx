@@ -57,31 +57,34 @@ function Popup() {
     const tab = await getActiveTab();
     const tabUrl = tab && tab.url;
 
-    chrome.runtime.sendMessage({ type: 'getStatus', tabUrl }, (res: StatusResponse | undefined) => {
-      if (chrome.runtime.lastError) {
-        setStatusText(t('popupStatusLoadFailed'));
-        setStatusOff(true);
-        setSupported(false);
-        setHost('');
-        return;
-      }
+    chrome.runtime.sendMessage(
+      { type: 'getStatus', tabUrl, tabId: tab && tab.id },
+      (res: StatusResponse | undefined) => {
+        if (chrome.runtime.lastError) {
+          setStatusText(t('popupStatusLoadFailed'));
+          setStatusOff(true);
+          setSupported(false);
+          setHost('');
+          return;
+        }
 
-      const nextSupported = !!(res && res.supported);
-      const nextHost = (res && res.host) || '';
-      const nextEnabled = !!(res && res.enabled);
+        const nextSupported = !!(res && res.supported);
+        const nextHost = (res && res.host) || '';
+        const nextEnabled = !!(res && res.enabled);
 
-      setSupported(nextSupported);
-      setHost(nextHost);
+        setSupported(nextSupported);
+        setHost(nextHost);
 
-      if (!nextSupported) {
-        setEnabled(false);
-        setStatusText(t('popupUseOnWebpage'));
-        setStatusOff(true);
-        return;
-      }
+        if (!nextSupported) {
+          setEnabled(false);
+          setStatusText(t('popupUseOnWebpage'));
+          setStatusOff(true);
+          return;
+        }
 
-      applyStatus(nextEnabled, nextHost, res && res.embedHosts);
-    });
+        applyStatus(nextEnabled, nextHost, res && res.embedHosts);
+      },
+    );
   }, [applyStatus]);
 
   useEffect(() => {

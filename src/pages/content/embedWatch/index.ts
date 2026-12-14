@@ -1,6 +1,6 @@
 /**
  * Isolated-world iframe watcher: report embed hosts as player iframes appear.
- * Injected only into the top frame (allFrames: false). The background uses sender.tab.url
+ * Runs in every enabled frame at document_start. The background uses sender.tab.url
  * as the main-site key, so this script does not take args.
  */
 (function embedWatch() {
@@ -11,19 +11,20 @@
   w.__devtoolsUnlockEmbedWatch = true;
 
   let timer = 0;
+  const reportedHosts = new Set<string>();
 
   const report = () => {
-    const hosts: string[] = [];
+    const hosts = new Set<string>();
     try {
       if (location.hostname) {
-        hosts.push(location.hostname);
+        hosts.add(location.hostname);
       }
       const nodes = document.querySelectorAll('iframe[src]');
       for (let i = 0; i < nodes.length; i++) {
         try {
           const host = new URL((nodes[i] as HTMLIFrameElement).src, location.href).hostname;
           if (host) {
-            hosts.push(host);
+            hosts.add(host);
           }
         } catch (error) {
           console.warn('[devtools-unlock] embedWatch iframe src parse skipped', error);
@@ -32,22 +33,36 @@
     } catch (error) {
       console.warn('[devtools-unlock] embedWatch report failed', error);
     }
-    chrome.runtime.sendMessage({ type: 'embedHostsSeen', hosts }).catch(error => {
-      console.warn('[devtools-unlock] embedHostsSeen send failed', error);
-    });
+    const newHosts = Array.from(hosts).filter(host => !reportedHosts.has(host));
+    if (!newHosts.length) {
+      return;
+    }
+    chrome.runtime
+      .sendMessage({ type: 'embedHostsSeen', hosts: newHosts })
+      .then(response => {
+        if (response && response.ok) {
+          newHosts.forEach(host => reportedHosts.add(host));
+        }
+      })
+      .catch(error => {
+        console.warn('[devtools-unlock] embedHostsSeen send failed', error);
+      });
   };
 
   const schedule = () => {
     if (timer) {
-      clearTimeout(timer);
+      return;
     }
-    timer = window.setTimeout(report, 200);
+    timer = window.setTimeout(() => {
+      timer = 0;
+      report();
+    }, 200);
   };
 
   report();
   try {
     const mo = new MutationObserver(schedule);
-    mo.observe(document.documentElement || document, {
+    mo.observe(document, {
       childList: true,
       subtree: true,
       attributes: true,

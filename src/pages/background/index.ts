@@ -15,6 +15,19 @@ import { executeScriptCompat } from '@src/shared/scripting';
 reloadOnUpdate('pages/background');
 
 const SCRIPT_ID = 'devtools-unlock-main';
+const EMBED_WATCH_SCRIPT_ID = 'devtools-unlock-embed-watch';
+
+let hostGroupsTransaction: Promise<void> = Promise.resolve();
+
+/** Keep storage migrations, whitelist updates, and script registration in one ordered queue. */
+function withHostGroups<T>(operation: (groups: HostGroups) => T | Promise<T>): Promise<T> {
+  const result = hostGroupsTransaction.then(async () => operation(await migrateAndGetHostGroups()));
+  hostGroupsTransaction = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
 
 /** Open-source repository opened once after first install. */
 const GITHUB_REPO_URL = 'https://github.com/webLiang/devtools-unlock';
@@ -33,6 +46,19 @@ const ICON_OFF = {
   48: 'icons/icon48-off.png',
   128: 'icons/icon128-off.png',
 };
+
+/**
+ * Toolbar setIcon fetches the path from the service worker URL, so a bare
+ * `icons/...` path 404s and the button stays on the gray manifest icon.
+ * Extension-root URLs load the lit and gray PNGs.
+ */
+function actionIconPath(files: { 16: string; 48: string; 128: string }): Record<string, string> {
+  return {
+    16: chrome.runtime.getURL(files[16]),
+    48: chrome.runtime.getURL(files[48]),
+    128: chrome.runtime.getURL(files[128]),
+  };
+}
 
 /**
  * Load and migrate storage: hostGroups is source of truth; support legacy enabled / flat enabledHosts.
@@ -133,17 +159,19 @@ async function collectTabHosts(tabId: number | undefined, mainHost: string): Pro
   return Array.from(hosts);
 }
 
-/** Unregister the unlock content script. */
+/** Remove both scripts, including when upgrading from an unlock-only registration. */
 async function unregisterUnlock(): Promise<void> {
-  try {
-    await chrome.scripting.unregisterContentScripts({ ids: [SCRIPT_ID] });
-  } catch (error) {
-    console.warn('[devtools-unlock] unregisterContentScripts expected miss', error);
+  for (const id of [SCRIPT_ID, EMBED_WATCH_SCRIPT_ID]) {
+    try {
+      await chrome.scripting.unregisterContentScripts({ ids: [id] });
+    } catch (error) {
+      console.warn('[devtools-unlock] unregisterContentScripts expected miss', error);
+    }
   }
 }
 
 /**
- * Register MAIN-world content script for the whitelist; unregister when empty.
+ * Register unlock and iframe discovery at document_start; unregister when empty.
  */
 async function registerUnlockForHosts(hosts: string[]): Promise<void> {
   await unregisterUnlock();
@@ -161,19 +189,30 @@ async function registerUnlockForHosts(hosts: string[]): Promise<void> {
       world: 'MAIN',
       allFrames: true,
     },
+    {
+      id: EMBED_WATCH_SCRIPT_ID,
+      matches: hosts.map(host => `*://${host}/*`),
+      excludeMatches: EXCLUDE_MATCHES,
+      js: [EMBED_WATCH_FILE],
+      runAt: 'document_start',
+      world: 'ISOLATED',
+      allFrames: true,
+    },
   ]);
 }
 
 /** Sync content-script registration from storage. */
 async function syncRegistration(): Promise<void> {
-  const groups = await migrateAndGetHostGroups();
-  await registerUnlockForHosts(flattenHostGroups(groups));
+  await withHostGroups(groups => registerUnlockForHosts(flattenHostGroups(groups)));
 }
 
 /**
  * Reload the tab; prefer tabs.reload, fall back to executeScript.
  */
-async function reloadTab(tabId: number | undefined, tabUrl: string | undefined): Promise<'reloaded' | 'skipped' | 'failed'> {
+async function reloadTab(
+  tabId: number | undefined,
+  tabUrl: string | undefined,
+): Promise<'reloaded' | 'skipped' | 'failed'> {
   if (!tabId || !isSupportedUrl(tabUrl)) {
     return 'skipped';
   }
@@ -202,30 +241,47 @@ async function reloadTab(tabId: number | undefined, tabUrl: string | undefined):
 /**
  * Set toolbar icon for a tab: lit when that site is unlocked, gray otherwise.
  */
-async function updateActionIconForTab(tabId: number | undefined, tabUrl: string | undefined): Promise<void> {
+async function updateActionIconForTab(
+  tabId: number | undefined,
+  tabUrl: string | undefined,
+  alsoDefault = false,
+): Promise<void> {
   if (!tabId) {
     return;
   }
   try {
     const host = parseHost(tabUrl);
-    const groups = await migrateAndGetHostGroups();
-    const on = !!(host && Object.prototype.hasOwnProperty.call(groups, host));
-    await chrome.action.setIcon({
-      tabId,
-      path: on ? ICON_ON : ICON_OFF,
-    });
+    const on = await withHostGroups(groups => !!(host && Object.prototype.hasOwnProperty.call(groups, host)));
+    const path = actionIconPath(on ? ICON_ON : ICON_OFF);
+    await chrome.action.setIcon({ tabId, path });
+    // The toolbar button uses the default icon until a per-tab icon is applied.
+    // Also set the default while this tab is the one the user is looking at.
+    if (alsoDefault) {
+      await chrome.action.setIcon({ path });
+    }
   } catch (error) {
     console.warn('[devtools-unlock] updateActionIconForTab failed', error);
   }
 }
 
-/** Refresh icon for the active tab in the current window. */
-async function updateActiveTabIcon(): Promise<void> {
+/** Refresh toolbar icons for every open tab. Extension reload clears per-tab icons. */
+async function updateAllTabIcons(): Promise<void> {
   try {
-    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const tabs = await chrome.tabs.query({});
+    await Promise.all(tabs.map(tab => updateActionIconForTab(tab.id, tab.url)));
+  } catch (error) {
+    console.warn('[devtools-unlock] updateAllTabIcons failed', error);
+  }
+}
+
+/** Refresh the icon for the active tab of one window. */
+async function updateActiveTabIcon(windowId?: number): Promise<void> {
+  try {
+    const query = windowId == null ? { active: true, lastFocusedWindow: true } : { active: true, windowId };
+    const tabs = await chrome.tabs.query(query);
     const tab = tabs && tabs[0];
     if (tab && tab.id != null) {
-      await updateActionIconForTab(tab.id, tab.url);
+      await updateActionIconForTab(tab.id, tab.url, true);
     }
   } catch (error) {
     console.warn('[devtools-unlock] updateActiveTabIcon failed', error);
@@ -240,14 +296,15 @@ async function mergeEmbedHosts(mainHost: string, hosts: string[]): Promise<boole
   if (!mainHost) {
     return false;
   }
-  const groups = await migrateAndGetHostGroups();
-  const { groups: next, added } = mergeHostsIntoGroup(groups, mainHost, hosts);
-  if (!added) {
-    return false;
-  }
-  await saveHostGroups(next);
-  await registerUnlockForHosts(flattenHostGroups(next));
-  return true;
+  return withHostGroups(async groups => {
+    const { groups: next, added } = mergeHostsIntoGroup(groups, mainHost, hosts);
+    if (!added) {
+      return false;
+    }
+    await saveHostGroups(next);
+    await registerUnlockForHosts(flattenHostGroups(next));
+    return true;
+  });
 }
 
 /**
@@ -279,7 +336,7 @@ async function injectEmbedWatch(tabId: number | undefined, mainHost: string): Pr
   }
   try {
     await executeScriptCompat({
-      target: { tabId, allFrames: false },
+      target: { tabId, allFrames: true },
       world: 'ISOLATED',
       injectImmediately: true,
       files: [EMBED_WATCH_FILE],
@@ -291,6 +348,7 @@ async function injectEmbedWatch(tabId: number | undefined, mainHost: string): Pr
 
 chrome.runtime.onInstalled.addListener(() => {
   syncRegistration()
+    .then(() => updateAllTabIcons())
     .then(() => updateActiveTabIcon())
     .catch(error => {
       console.warn('[devtools-unlock] onInstalled sync failed', error);
@@ -299,16 +357,26 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onStartup.addListener(() => {
   syncRegistration()
+    .then(() => updateAllTabIcons())
     .then(() => updateActiveTabIcon())
     .catch(error => {
       console.warn('[devtools-unlock] onStartup sync failed', error);
     });
 });
 
+chrome.windows.onFocusChanged.addListener(windowId => {
+  if (windowId === chrome.windows.WINDOW_ID_NONE) {
+    return;
+  }
+  updateActiveTabIcon(windowId).catch(error => {
+    console.warn('[devtools-unlock] windows.onFocusChanged icon update failed', error);
+  });
+});
+
 chrome.tabs.onActivated.addListener(activeInfo => {
   chrome.tabs
     .get(activeInfo.tabId)
-    .then(tab => updateActionIconForTab(tab.id, tab.url))
+    .then(tab => updateActionIconForTab(tab.id, tab.url, true))
     .catch(error => {
       console.warn('[devtools-unlock] tabs.onActivated icon update failed', error);
     });
@@ -326,9 +394,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!host) {
     return;
   }
-  migrateAndGetHostGroups()
-    .then(async groups => {
-      if (!Object.prototype.hasOwnProperty.call(groups, host)) {
+  withHostGroups(groups => Object.prototype.hasOwnProperty.call(groups, host))
+    .then(async enabled => {
+      if (!enabled) {
         return;
       }
       await injectEmbedWatch(tabId, host);
@@ -341,7 +409,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
 type RuntimeMessage =
   | { type: 'embedHostsSeen'; hosts?: string[] }
-  | { type: 'getStatus'; tabUrl?: string }
+  | { type: 'getStatus'; tabUrl?: string; tabId?: number }
   | { type: 'setEnabled'; enabled?: boolean; tabId?: number; tabUrl?: string };
 
 chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendResponse) => {
@@ -351,6 +419,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     mergeEmbedHosts(mainHost, message.hosts || [])
       .then(async added => {
         if (added && tabId) {
+          await injectEmbedWatch(tabId, mainHost);
           await injectUnlockAllFrames(tabId);
         }
         sendResponse({ ok: true, added: !!added });
@@ -365,8 +434,13 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
   if (message.type === 'getStatus') {
     const host = parseHost(message.tabUrl);
     const supported = !!host;
+    if (message.tabId != null) {
+      updateActionIconForTab(message.tabId, message.tabUrl, true).catch(error => {
+        console.warn('[devtools-unlock] getStatus icon update failed', error);
+      });
+    }
 
-    migrateAndGetHostGroups()
+    withHostGroups(groups => groups)
       .then(groups => {
         const group = host && Array.isArray(groups[host]) ? groups[host] : [];
         sendResponse({
@@ -394,17 +468,19 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       return false;
     }
 
-    migrateAndGetHostGroups()
-      .then(async groups => {
-        const next = { ...groups };
-        if (enabled) {
-          next[host] = await collectTabHosts(tabId, host);
-        } else {
-          delete next[host];
-        }
-        await saveHostGroups(next);
-        await registerUnlockForHosts(flattenHostGroups(next));
-        await updateActionIconForTab(tabId, tabUrl);
+    withHostGroups(async groups => {
+      const next = { ...groups };
+      if (enabled) {
+        next[host] = await collectTabHosts(tabId, host);
+      } else {
+        delete next[host];
+      }
+      await saveHostGroups(next);
+      await registerUnlockForHosts(flattenHostGroups(next));
+      return next;
+    })
+      .then(async next => {
+        await updateActionIconForTab(tabId, tabUrl, true);
         const reloadResult = await reloadTab(tabId, tabUrl);
         sendResponse({
           ok: true,

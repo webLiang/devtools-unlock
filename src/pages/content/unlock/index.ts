@@ -18,13 +18,49 @@
   'use strict';
 
   const TAG = '[devtools-unlock]';
-  if (window.__devtoolsUnlockInstalled) {
+  // executeScript({ allFrames: true }) does not apply registered excludeMatches.
+  // Check the origin before reading DOM or touching any page APIs.
+  if (/(^|\.)challenges\.cloudflare\.com\.?$/i.test(location.hostname)) {
     return;
   }
+  if (window.__devtoolsUnlockInstalled || window.__devtoolsUnlockPending) {
+    return;
+  }
+  const pending = { timer: undefined, observer: undefined, cancelled: false };
+  window.__devtoolsUnlockPending = pending;
+
+  function stopBootResources() {
+    if (pending.timer !== undefined) {
+      clearInterval(pending.timer);
+      pending.timer = undefined;
+    }
+    if (pending.observer) {
+      pending.observer.disconnect();
+      pending.observer = undefined;
+    }
+  }
+
+  function clearPendingBoot() {
+    stopBootResources();
+    if (window.__devtoolsUnlockPending === pending) {
+      delete window.__devtoolsUnlockPending;
+    }
+    if (window.__devtoolsUnlockOff === cancelPendingUnlock) {
+      delete window.__devtoolsUnlockOff;
+    }
+  }
+
+  function cancelPendingUnlock() {
+    pending.cancelled = true;
+    clearPendingBoot();
+  }
+
+  // Disabling the extension must also cancel hooks deferred by a challenge.
+  window.__devtoolsUnlockOff = cancelPendingUnlock;
 
   /** CF interstitial title patterns (multi-locale). */
   const CF_TITLE_RE =
-    /just a moment|请稍候|checking your browser|um momento|un momento|bitte warten|veuillez patienter|대기|少々お待ち|ожидание/i;
+    /^\s*(?:just a moment|请稍候|checking your browser|um momento|un momento|bitte warten|veuillez patienter|대기|少々お待ち|ожидание)(?:\.{1,3}|…)?\s*$/i;
 
   /** Whether this document looks like an active Cloudflare challenge page. */
   function isCloudflareChallengePage() {
@@ -32,6 +68,7 @@
       if (typeof window._cf_chl_opt === 'object' && window._cf_chl_opt) {
         return true;
       }
+      // The title is parsed before the challenge script and body at document_start.
       if (CF_TITLE_RE.test(document.title || '')) {
         return true;
       }
@@ -41,19 +78,15 @@
       const scripts = document.getElementsByTagName('script');
       for (let i = 0; i < scripts.length; i++) {
         const src = scripts[i].src || '';
-        if (
-          src.indexOf('/cdn-cgi/challenge-platform/') !== -1 ||
-          src.indexOf('challenges.cloudflare.com') !== -1
-        ) {
+        // Turnstile widgets and /jsd scripts also appear on normal application pages.
+        if (/\/cdn-cgi\/challenge-platform\/[^?#]*\/orchestrate\/(?:chl_page|managed|jsch)(?:[/?#]|$)/i.test(src)) {
           return true;
         }
       }
       if (
         document.getElementById('challenge-form') ||
         document.getElementById('challenge-running') ||
-        document.querySelector(
-          '.cf-browser-verification, #cf-challenge-running, [name="cf-turnstile-response"]'
-        )
+        document.querySelector('.cf-browser-verification, #cf-challenge-running')
       ) {
         return true;
       }
@@ -76,21 +109,12 @@
     installUnlock();
   }
 
-  /** Poll until CF interstitial is gone, then install (or give up after timeout). */
+  /** Poll until the interstitial is gone. A slow challenge must never force hooks on. */
   function waitForChallengeEndThenInstall() {
-    const started = Date.now();
-    /** Max wait for challenge UI to clear without a full navigation. */
-    const MAX_WAIT_MS = 120000;
-    const timer = setInterval(function unlockCfWaitTick() {
+    pending.timer = setInterval(function unlockCfWaitTick() {
       if (!isCloudflareChallengePage()) {
-        clearInterval(timer);
         installUnlock();
         return;
-      }
-      if (Date.now() - started > MAX_WAIT_MS) {
-        clearInterval(timer);
-        console.warn(TAG, 'CF challenge still present after timeout — installing anyway');
-        installUnlock();
       }
     }, 300);
   }
@@ -122,12 +146,14 @@
         tryBootOnce();
       }
     });
+    pending.observer = mo;
 
     function tryBootOnce() {
-      if (booted || window.__devtoolsUnlockInstalled) {
+      if (booted || pending.cancelled || window.__devtoolsUnlockInstalled) {
         return;
       }
       booted = true;
+      stopBootResources();
       try {
         mo.disconnect();
       } catch (e) {
@@ -147,7 +173,7 @@
     }
     // Do NOT install in queueMicrotask: it often runs before <title>/CF markers are parsed
     // and would hook the interstitial. Fallback only after a short delay.
-    setTimeout(function unlockCfBootFallback() {
+    pending.timer = setTimeout(function unlockCfBootFallback() {
       if (!booted) {
         tryBootOnce();
       }
@@ -156,14 +182,64 @@
 
   /** Install all anti-devtools hooks (idempotent via __devtoolsUnlockInstalled). */
   function installUnlock() {
-    if (window.__devtoolsUnlockInstalled) {
+    if (pending.cancelled || window.__devtoolsUnlockInstalled) {
       return;
     }
+    clearPendingBoot();
     window.__devtoolsUnlockInstalled = true;
 
+    let sessionStore;
+    try {
+      sessionStore = window.sessionStorage;
+    } catch (e) {
+      // Sandboxed frames and blocked storage must not prevent the other hooks.
+    }
+    const storageProto = window.Storage && window.Storage.prototype;
+
+    /**
+     * Window size accessors live on the prototype in Chromium.
+     * @param {string} key
+     */
+    function sizeDescriptor(key) {
+      let obj = window;
+      while (obj) {
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (desc) {
+          return desc;
+        }
+        obj = Object.getPrototypeOf(obj);
+      }
+      return undefined;
+    }
+
+    /**
+     * Read a size through the descriptor captured before our own getters.
+     * @param {PropertyDescriptor|undefined} desc
+     * @param {number} fallback
+     */
+    function readSize(desc, fallback) {
+      try {
+        if (desc && typeof desc.get === 'function') {
+          return desc.get.call(window);
+        }
+        if (desc && 'value' in desc && typeof desc.value === 'number') {
+          return desc.value;
+        }
+      } catch (e) {
+        // A cross-origin frame can throw when the native getter runs.
+      }
+      return fallback;
+    }
+
     const saved = {
-      outerWDesc: Object.getOwnPropertyDescriptor(window, 'outerWidth'),
-      outerHDesc: Object.getOwnPropertyDescriptor(window, 'outerHeight'),
+      innerWDesc: sizeDescriptor('innerWidth'),
+      innerHDesc: sizeDescriptor('innerHeight'),
+      outerWDesc: sizeDescriptor('outerWidth'),
+      outerHDesc: sizeDescriptor('outerHeight'),
+      innerWOwn: Object.prototype.hasOwnProperty.call(window, 'innerWidth'),
+      innerHOwn: Object.prototype.hasOwnProperty.call(window, 'innerHeight'),
+      outerWOwn: Object.prototype.hasOwnProperty.call(window, 'outerWidth'),
+      outerHOwn: Object.prototype.hasOwnProperty.call(window, 'outerHeight'),
       fnToString: Function.prototype.toString,
       dateToString: Date.prototype.toString,
       regToString: RegExp.prototype.toString,
@@ -181,22 +257,34 @@
       windowOpen: window.open,
       windowClose: window.close,
       windowStop: window.stop,
+      Blob: window.Blob,
       consoleLog: console.log,
+      consoleDebug: console.debug,
       consoleTable: console.table,
       consoleClear: console.clear,
-      sessionSetItem: window.sessionStorage && sessionStorage.setItem,
-      sessionGetItem: window.sessionStorage && sessionStorage.getItem,
+      storageSetItemDesc: storageProto && Object.getOwnPropertyDescriptor(storageProto, 'setItem'),
+      sessionGetItem: storageProto && storageProto.getItem,
+      sessionRemoveItem: storageProto && storageProto.removeItem,
       docInnerHTMLDesc: Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML'),
       docInnerTextDesc: Object.getOwnPropertyDescriptor(Element.prototype, 'innerText'),
+      devtoolsFormattersDesc: Object.getOwnPropertyDescriptor(window, 'devtoolsFormatters'),
+      disableDevtoolDesc: Object.getOwnPropertyDescriptor(window, 'disableDevtool'),
+      DisableDevtoolDesc: Object.getOwnPropertyDescriptor(window, 'DisableDevtool'),
+      devtoolsDetectorDesc: Object.getOwnPropertyDescriptor(window, 'devtoolsDetector'),
+      windowOnloadDesc: Object.getOwnPropertyDescriptor(window, 'onload'),
     };
 
     const snap = {
       innerW: window.innerWidth,
       innerH: window.innerHeight,
     };
+    // Browser chrome (toolbar, scrollbar) is part of the gap before DevTools docks.
+    const baseGap = {
+      w: readSize(saved.outerWDesc, window.outerWidth) - readSize(saved.innerWDesc, window.innerWidth),
+      h: readSize(saved.outerHDesc, window.outerHeight) - readSize(saved.innerHDesc, window.innerHeight),
+    };
 
-    const BLOCK_URL_RE =
-      /theajack\.github\.io\/disable-devtool|disable-devtool\/404\.html/i;
+    const BLOCK_URL_RE = /theajack\.github\.io\/disable-devtool|disable-devtool\/404\.html/i;
 
     /**
      * JS-assigned dumps used by MacCMS / 太乙播放器 security.js.
@@ -273,9 +361,9 @@
       ) {
         return false;
       }
-      // core.bundle: _detectLoop(500), console.clear(100), penalty interval(100)
-      return /isDevToolOpened|ondevtoolopen|onDevToolOpen|DevToolOpen|detector|clearLog|clearDevTool|markDevTool|f3w5S8C|v1i\(|A7u\(|detect(?:Loop)?|_detectLoo|devtoolsFo|checkers|console\.clear|native code|WJwgqCmf/i.test(
-        fnText
+      // Match anti-devtools APIs, not generic media feature detection or obfuscator names.
+      return /\b(?:isDevToolOpened|ondevtoolopen|DevToolOpen|clearDevTool|markDevTool|f3w5S8C|_detectLoop|devtoolsFormatters|devtoolsDetector|WJwgqCmf)\b/i.test(
+        fnText,
       );
     }
 
@@ -331,27 +419,47 @@
      * and block writing it again so one hit does not punish every reload.
      */
     function installSessionDevtoolGuard() {
+      if (!sessionStore || !saved.storageSetItemDesc) {
+        return;
+      }
       try {
-        if (sessionStorage.getItem('devtool') === 'open') {
-          sessionStorage.removeItem('devtool');
+        if (saved.sessionGetItem.call(sessionStore, 'devtool') === 'open') {
+          saved.sessionRemoveItem.call(sessionStore, 'devtool');
           console.warn(TAG, 'cleared sessionStorage.devtool');
+        }
+        // AV01 stores a timestamp here for a few seconds after a hit.
+        if (saved.sessionGetItem.call(sessionStore, '__v_rl') != null) {
+          saved.sessionRemoveItem.call(sessionStore, '__v_rl');
+          console.warn(TAG, 'cleared sessionStorage devtools latch');
         }
       } catch (e) {
         // ignore
       }
 
-      if (!saved.sessionSetItem) {
-        return;
-      }
-
       try {
-        sessionStorage.setItem = mimicNative(function unlockSessionSetItem(key, value) {
-          if (String(key) === 'devtool' && String(value) === 'open') {
-            console.warn(TAG, 'blocked sessionStorage.devtool=open');
-            return;
-          }
-          return saved.sessionSetItem.call(sessionStorage, key, value);
-        }, saved.sessionSetItem);
+        // Assigning sessionStorage.setItem writes a storage entry in some browsers.
+        // Patch the shared method while keeping localStorage and borrowed calls intact.
+        const original = saved.storageSetItemDesc.value;
+        Object.defineProperty(storageProto, 'setItem', {
+          ...saved.storageSetItemDesc,
+          value: mimicNative(function unlockSessionSetItem(key, value) {
+            if (this !== sessionStore || arguments.length < 2 || typeof key === 'symbol' || typeof value === 'symbol') {
+              return original.apply(this, arguments);
+            }
+            // Coerce once, in native argument order; conversion can have side effects.
+            const storageKey = String(key);
+            const storageValue = String(value);
+            if (storageKey === 'devtool' && storageValue === 'open') {
+              console.warn(TAG, 'blocked sessionStorage.devtool=open');
+              return;
+            }
+            if (storageKey === '__v_rl') {
+              console.warn(TAG, 'blocked sessionStorage devtools latch');
+              return;
+            }
+            return original.call(this, storageKey, storageValue);
+          }, original),
+        });
       } catch (e) {
         // ignore
       }
@@ -418,9 +526,16 @@
       if (delay !== 1 && delay !== 50 && delay !== 100 && delay !== 500) {
         return false;
       }
-      // e1-player penalty callbacks are obfuscated via BB6R/qjOP; may lack location/reload literals
-      return /reload|location|href|v1i|A7u|ca\(|u\(\)|qjOP|BB6R|UXJzb|devtoolsDetector|baidu\.com/i.test(
-        fnText
+      if (BLOCK_URL_RE.test(fnText)) {
+        return true;
+      }
+      // These exact punishment callbacks are preserved in analysis/ fixtures.
+      // BB6R/qjOP also name ordinary player code, so those names alone are insufficient.
+      return (
+        (fnText.length < 160 && /\b\w+\.(?:v1i|A7u)\s*\(\s*\)\s*[,;]\s*u\s*\(\s*\)/.test(fnText)) ||
+        /\bwindow\s*\[\s*BB6R\.qjOP\s*\(\s*0\s*\)\s*\]\s*\[\s*BB6R\.qjOP\s*\(\s*8\s*\)\s*\]\s*\(\s*BB6R\.qjOP\s*\(\s*320\s*\)\s*\)/.test(
+          fnText,
+        )
       );
     }
 
@@ -460,34 +575,77 @@
       );
     }
 
+    /**
+     * Docked DevTools shrinks innerWidth/innerHeight while outer stays put.
+     * AV01 stores the first outer size and treats a later shrink of inner
+     * size as DevTools. Report the content box with that extra gap removed,
+     * and keep outer equal to the reported inner size.
+     * @returns {{w: number, h: number}}
+     */
+    function reportedViewport() {
+      const outerW = readSize(saved.outerWDesc, snap.innerW);
+      const outerH = readSize(saved.outerHDesc, snap.innerH);
+      const innerW = readSize(saved.innerWDesc, snap.innerW);
+      const innerH = readSize(saved.innerHDesc, snap.innerH);
+      // AV01 treats an extra gap above 16px as a docked panel. Mask from that point.
+      const DOCKED_GAP = 16;
+      const extraW = outerW - innerW - baseGap.w;
+      const extraH = outerH - innerH - baseGap.h;
+      return {
+        w: extraW > DOCKED_GAP ? outerW - baseGap.w : innerW,
+        h: extraH > DOCKED_GAP ? outerH - baseGap.h : innerH,
+      };
+    }
+
+    /** Hide a docked DevTools panel from both inner and outer window size. */
     function installViewportMask() {
-      Object.defineProperty(window, 'outerWidth', {
-        configurable: true,
-        get() {
-          return snap.innerW;
-        },
-      });
-      Object.defineProperty(window, 'outerHeight', {
-        configurable: true,
-        get() {
-          return snap.innerH;
-        },
-      });
-      window.addEventListener(
-        'resize',
-        function refreshSnap() {
-          snap.innerW = window.innerWidth;
-          snap.innerH = window.innerHeight;
-        },
-        true
-      );
+      const size = reportedViewport();
+      snap.innerW = size.w;
+      snap.innerH = size.h;
+
+      function defineSize(key, axis) {
+        try {
+          Object.defineProperty(window, key, {
+            configurable: true,
+            get() {
+              const next = reportedViewport();
+              snap.innerW = next.w;
+              snap.innerH = next.h;
+              return axis === 'w' ? next.w : next.h;
+            },
+          });
+        } catch (e) {
+          // A non-configurable size property has to stay native.
+        }
+      }
+
+      defineSize('innerWidth', 'w');
+      defineSize('innerHeight', 'h');
+      defineSize('outerWidth', 'w');
+      defineSize('outerHeight', 'h');
     }
 
     function installConsoleMask() {
       const names = [
-        'log', 'warn', 'error', 'info', 'debug', 'trace', 'table', 'clear',
-        'dir', 'dirxml', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd',
-        'count', 'assert', 'profile', 'profileEnd',
+        'log',
+        'warn',
+        'error',
+        'info',
+        'debug',
+        'trace',
+        'table',
+        'clear',
+        'dir',
+        'dirxml',
+        'group',
+        'groupCollapsed',
+        'groupEnd',
+        'time',
+        'timeEnd',
+        'count',
+        'assert',
+        'profile',
+        'profileEnd',
       ];
 
       for (let i = 0; i < names.length; i++) {
@@ -545,11 +703,51 @@
       };
     }
 
-    /** Silence console output to reduce Performance / FuncToString detectors. */
+    /**
+     * Silence console methods that anti-debug probes use as side channels.
+     * AV01 calls console.debug with an Error whose stack getter counts reads.
+     * Opening DevTools can assign a wrapper back onto these methods; a setter
+     * keeps the noop in place. The noop must not touch its arguments.
+     */
     function installConsoleTimingMask() {
-      console.log = function unlockConsoleLog() {};
-      console.table = function unlockConsoleTable() {};
-      console.clear = function unlockConsoleClear() {};
+      const methods = [
+        ['log', function unlockConsoleLog() {}],
+        ['debug', function unlockConsoleDebug() {}],
+        ['table', function unlockConsoleTable() {}],
+        ['clear', function unlockConsoleClear() {}],
+      ];
+      for (let i = 0; i < methods.length; i++) {
+        const key = methods[i][0];
+        const noop = methods[i][1];
+        try {
+          Object.defineProperty(console, key, {
+            configurable: true,
+            enumerable: true,
+            get() {
+              return noop;
+            },
+            set() {
+              // DevTools reassigns console.debug when it attaches. Keep the noop.
+            },
+          });
+        } catch (e) {
+          console[key] = noop;
+        }
+      }
+    }
+
+    /** Put a console method back. Assignment would hit the setter installed above. */
+    function restoreConsoleMethod(key, original) {
+      try {
+        Object.defineProperty(console, key, {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: original,
+        });
+      } catch (e) {
+        console[key] = original;
+      }
     }
 
     function installNavigationGuard() {
@@ -699,7 +897,8 @@
     }
 
     function installDisableDevtoolApiTrap() {
-      const fakeApi = {
+      // disable-devtool exports a callable initializer with properties on the function.
+      const fakeApi = Object.assign(function unlockDisableDevtool() {}, {
         isRunning: true,
         isSuspend: true,
         isDevToolOpened: function () {
@@ -710,7 +909,7 @@
         md5: function () {
           return '';
         },
-      };
+      });
 
       const names = ['DisableDevtool', 'disableDevtool'];
       for (let i = 0; i < names.length; i++) {
@@ -834,6 +1033,182 @@
       }
     }
 
+    /** NEPU's audited bap.js invokes its literal-debugger probe directly from onload. */
+    function installNepuOnloadGuard() {
+      if (location.hostname !== 'nepu.xn--6frz82g') {
+        return;
+      }
+      let descriptor = saved.windowOnloadDesc;
+      let prototype = Object.getPrototypeOf(window);
+      while (!descriptor && prototype) {
+        descriptor = Object.getOwnPropertyDescriptor(prototype, 'onload');
+        prototype = Object.getPrototypeOf(prototype);
+      }
+      if (!descriptor || !descriptor.get || !descriptor.set) {
+        return;
+      }
+      try {
+        Object.defineProperty(window, 'onload', {
+          configurable: true,
+          enumerable: descriptor.enumerable,
+          get() {
+            return descriptor.get.call(this);
+          },
+          set(value) {
+            if (typeof value === 'function') {
+              try {
+                const script = document.currentScript;
+                const url = script && script.src && new URL(script.src, location.href);
+                if (url && url.origin === location.origin && url.pathname === '/requirements/bap.js') {
+                  console.warn(TAG, 'blocked NEPU anti-debug onload handler');
+                  return;
+                }
+              } catch (e) {
+                // Preserve native assignment when the script origin cannot be checked.
+              }
+            }
+            return descriptor.set.call(this, value);
+          },
+        });
+      } catch (e) {
+        // A non-configurable event-handler property must remain native.
+      }
+    }
+
+    /**
+     * AV01 times a Worker whose source is `debugger` between two performance.now()
+     * calls. DevTools pauses that statement, the posted delay is large, and the
+     * player sets itself unavailable. Strip only that probe. Other blobs stay intact.
+     * @param {BlobPart[]|undefined} parts
+     * @returns {BlobPart[]|undefined}
+     */
+    function rewriteDebuggerProbe(parts) {
+      if (!parts || typeof parts.length !== 'number') {
+        return parts;
+      }
+      let combined = '';
+      for (let i = 0; i < parts.length; i++) {
+        if (typeof parts[i] !== 'string') {
+          return parts;
+        }
+        combined += parts[i];
+      }
+      if (!/\bdebugger\b/.test(combined) || !/postMessage/.test(combined) || !/performance/.test(combined)) {
+        return parts;
+      }
+      return [combined.replace(/\bdebugger\b/g, 'void 0')];
+    }
+
+    /** Rewrite the worker timing probe before URL.createObjectURL sees the blob. */
+    function installWorkerProbeMask() {
+      const NativeBlob = saved.Blob;
+      if (typeof NativeBlob !== 'function') {
+        return;
+      }
+
+      function PatchedBlob(parts, options) {
+        const rewritten = rewriteDebuggerProbe(parts);
+        return new NativeBlob(rewritten, options);
+      }
+
+      PatchedBlob.prototype = NativeBlob.prototype;
+      try {
+        Object.defineProperty(PatchedBlob, 'prototype', {
+          configurable: false,
+          writable: false,
+          value: NativeBlob.prototype,
+        });
+      } catch (e) {
+        // ignore
+      }
+      mimicNative(PatchedBlob, NativeBlob);
+      try {
+        window.Blob = PatchedBlob;
+      } catch (e) {
+        // ignore
+      }
+    }
+
+    /**
+     * AV01 skips its fast "devtools closed" path when the page is blurred.
+     * Docked DevTools steals focus while the tab stays visible. Keep focus
+     * in that case, and still report a real blur when the tab is hidden.
+     */
+    function installFocusMask() {
+      const proto = window.Document && window.Document.prototype;
+      const original = proto && proto.hasFocus;
+      if (!proto || typeof original !== 'function') {
+        return;
+      }
+      saved.hasFocus = original;
+      const wrapped = mimicNative(function unlockHasFocus() {
+        try {
+          if (document.visibilityState === 'visible') {
+            return true;
+          }
+        } catch (e) {
+          // A cross-origin document can throw. Use the native result.
+        }
+        return original.call(this);
+      }, original);
+      try {
+        proto.hasFocus = wrapped;
+      } catch (e) {
+        // A non-configurable hasFocus has to stay native.
+      }
+    }
+
+    /**
+     * Drop the cookie AV01 sets after a hit. v() treats `__v_m` as DevTools
+     * and keeps the player unavailable on later loads.
+     * @param {string} raw
+     * @returns {string}
+     */
+    function stripAv01LatchCookie(raw) {
+      return String(raw)
+        .split(';')
+        .filter(part => part.trim().split('=')[0] !== '__v_m')
+        .join(';');
+    }
+
+    /** Hide and refuse the AV01 devtools cookie without touching other cookies. */
+    function installAv01CookieGuard() {
+      const proto = window.Document && window.Document.prototype;
+      const desc = proto && Object.getOwnPropertyDescriptor(proto, 'cookie');
+      if (!desc || typeof desc.get !== 'function' || typeof desc.set !== 'function') {
+        return;
+      }
+      saved.cookieDesc = desc;
+      try {
+        desc.set.call(document, '__v_m=; Path=/; Max-Age=0; SameSite=Lax');
+      } catch (e) {
+        // The latch may already be gone, or this document may reject cookie writes.
+      }
+      try {
+        Object.defineProperty(proto, 'cookie', {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get() {
+            try {
+              return stripAv01LatchCookie(desc.get.call(this));
+            } catch (e) {
+              return '';
+            }
+          },
+          set(value) {
+            const name = String(value).split('=')[0].trim();
+            if (name === '__v_m') {
+              console.warn(TAG, 'blocked devtools latch cookie');
+              return;
+            }
+            return desc.set.call(this, value);
+          },
+        });
+      } catch (e) {
+        // A non-configurable cookie property has to stay native.
+      }
+    }
+
     function installTimerFilters() {
       window.setInterval = mimicNative(function unlockSetInterval(fn, delay) {
         if (isDevToolTimer(fn, delay)) {
@@ -862,20 +1237,35 @@
     installConsoleTimingMask();
     installDebuggerMask();
     installSessionDevtoolGuard();
+    installFocusMask();
+    installAv01CookieGuard();
     installDevtoolsFormattersGuard();
     installNavigationGuard();
     installDomGuard();
     installDisableDevtoolApiTrap();
     installDevtoolsDetectorTrap();
+    installNepuOnloadGuard();
+    installWorkerProbeMask();
     installTimerFilters();
 
+    /** Restore one window size property, or drop our own getter if it was inherited. */
+    function restoreSize(key, desc, wasOwn) {
+      try {
+        if (wasOwn && desc) {
+          Object.defineProperty(window, key, desc);
+        } else {
+          delete window[key];
+        }
+      } catch (e) {
+        // A non-configurable size property stays as installed.
+      }
+    }
+
     window.__devtoolsUnlockOff = function __devtoolsUnlockOff() {
-      if (saved.outerWDesc) {
-        Object.defineProperty(window, 'outerWidth', saved.outerWDesc);
-      }
-      if (saved.outerHDesc) {
-        Object.defineProperty(window, 'outerHeight', saved.outerHDesc);
-      }
+      restoreSize('innerWidth', saved.innerWDesc, saved.innerWOwn);
+      restoreSize('innerHeight', saved.innerHDesc, saved.innerHOwn);
+      restoreSize('outerWidth', saved.outerWDesc, saved.outerWOwn);
+      restoreSize('outerHeight', saved.outerHDesc, saved.outerHOwn);
 
       Function.prototype.toString = saved.fnToString;
       Date.prototype.toString = saved.dateToString;
@@ -886,12 +1276,27 @@
       } catch (e) {
         // ignore
       }
-      console.log = saved.consoleLog;
-      console.table = saved.consoleTable;
-      console.clear = saved.consoleClear;
-      if (saved.sessionSetItem) {
+      restoreConsoleMethod('log', saved.consoleLog);
+      restoreConsoleMethod('debug', saved.consoleDebug);
+      restoreConsoleMethod('table', saved.consoleTable);
+      restoreConsoleMethod('clear', saved.consoleClear);
+      if (saved.hasFocus) {
         try {
-          sessionStorage.setItem = saved.sessionSetItem;
+          Document.prototype.hasFocus = saved.hasFocus;
+        } catch (e) {
+          // ignore
+        }
+      }
+      if (saved.cookieDesc) {
+        try {
+          Object.defineProperty(Document.prototype, 'cookie', saved.cookieDesc);
+        } catch (e) {
+          // ignore
+        }
+      }
+      if (saved.storageSetItemDesc) {
+        try {
+          Object.defineProperty(storageProto, 'setItem', saved.storageSetItemDesc);
         } catch (e) {
           // ignore
         }
@@ -900,6 +1305,13 @@
       window.setTimeout = saved.setTimeout;
       EventTarget.prototype.addEventListener = saved.addEventListener;
       window.open = saved.windowOpen;
+      if (saved.Blob) {
+        try {
+          window.Blob = saved.Blob;
+        } catch (e) {
+          // ignore
+        }
+      }
       window.close = saved.windowClose;
       if (saved.windowStop) {
         try {
@@ -917,6 +1329,25 @@
       window.Location.prototype.assign = saved.locationAssign;
       window.Location.prototype.replace = saved.locationReplace;
       window.Location.prototype.reload = saved.locationReload;
+
+      if (saved.windowOnloadDesc) {
+        Object.defineProperty(window, 'onload', saved.windowOnloadDesc);
+      } else if (location.hostname === 'nepu.xn--6frz82g') {
+        delete window.onload;
+      }
+
+      Object.defineProperty(Element.prototype, 'innerHTML', saved.docInnerHTMLDesc);
+      if (saved.docInnerTextDesc) {
+        Object.defineProperty(Element.prototype, 'innerText', saved.docInnerTextDesc);
+      }
+      for (const key of ['devtoolsFormatters', 'disableDevtool', 'DisableDevtool', 'devtoolsDetector']) {
+        const desc = saved[key + 'Desc'];
+        if (desc) {
+          Object.defineProperty(window, key, desc);
+        } else {
+          delete window[key];
+        }
+      }
 
       delete window.__devtoolsUnlockInstalled;
       delete window.__devtoolsUnlockOff;
